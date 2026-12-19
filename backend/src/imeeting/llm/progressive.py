@@ -193,6 +193,85 @@ def minutes_payload(row: Minutes) -> dict:
     }
 
 
+def _merge_evidence(*groups: object) -> list:
+    merged: list = []
+    seen: set[str] = set()
+    for group in groups:
+        if not isinstance(group, list):
+            continue
+        for item in group:
+            if not isinstance(item, dict):
+                continue
+            signature = json.dumps(item, ensure_ascii=False, sort_keys=True, default=str)
+            if signature not in seen:
+                seen.add(signature)
+                merged.append(item)
+    return merged
+
+
+def _merge_rolling_delta(prev_payload: dict, result: dict) -> dict:
+    """把模型返回的增量条目合并进上一版，未返回的旧内容原样保留。"""
+    topics = [
+        dict(item) for item in prev_payload.get("topics") or []
+        if isinstance(item, dict)
+    ]
+    topic_index = {
+        str(item.get("title") or "").strip(): index
+        for index, item in enumerate(topics)
+        if str(item.get("title") or "").strip()
+    }
+    for topic in result.get("topics") or []:
+        if not isinstance(topic, dict):
+            continue
+        title = str(topic.get("title") or "").strip()
+        if title and title in topic_index:
+            index = topic_index[title]
+            old = topics[index]
+            updated = {**old, **topic}
+            for field in ("detail", "conclusion"):
+                if not str(topic.get(field) or "").strip() and old.get(field):
+                    updated[field] = old[field]
+            updated["evidence"] = _merge_evidence(
+                old.get("evidence"), topic.get("evidence")
+            )
+            topics[index] = updated
+        else:
+            topics.append(topic)
+            if title:
+                topic_index[title] = len(topics) - 1
+
+    todos = [
+        dict(item) for item in prev_payload.get("todos") or []
+        if isinstance(item, dict)
+    ]
+    todo_index = {
+        str(item.get("task") or "").strip(): index
+        for index, item in enumerate(todos)
+        if str(item.get("task") or "").strip()
+    }
+    for todo in result.get("todos") or []:
+        if not isinstance(todo, dict):
+            continue
+        task = str(todo.get("task") or "").strip()
+        if task and task in todo_index:
+            index = todo_index[task]
+            old = todos[index]
+            updated = {**old, **todo}
+            for field in ("owner", "due"):
+                if not str(todo.get(field) or "").strip() and old.get(field):
+                    updated[field] = old[field]
+            updated["evidence"] = _merge_evidence(
+                old.get("evidence"), todo.get("evidence")
+            )
+            todos[index] = updated
+        else:
+            todos.append(todo)
+            if task:
+                todo_index[task] = len(todos) - 1
+
+    return {**result, "topics": topics, "todos": todos}
+
+
 async def _rolling_update(
     previous: Minutes,
     new_lines: list[TranscriptLine],
@@ -208,8 +287,9 @@ async def _rolling_update(
         "topics": json.loads(previous.topics or "[]"),
         "todos": json.loads(previous.todos or "[]"),
     }
-    # Historical evidence is restored locally; asking the model to repeat every
-    # evidence id and unchanged todo eventually exhausts the output budget.
+    # The model gets the old state as context but returns only changes. Repeating
+    # every unchanged topic/evidence/todo would make the output grow with the
+    # meeting length and eventually exhaust the provider's output budget.
     prompt_previous = {
         **prev_payload,
         "topics": [{k: v for k, v in topic.items() if k != "evidence"}
@@ -227,21 +307,27 @@ async def _rolling_update(
     prompt_body = (
         "你是会议记录员。这是同一场会议的最新进展。请把「上一版纪要」与"
         "「新增转写」合并成更新后的阶段性纪要。\n"
+        "这是增量更新：只输出相对上一版的变更，由系统把它们合并进上一版；"
+        "不要重复未变化的摘要、议题或待办，否则长会议的输出会超过模型上限。\n"
         "要求：\n"
-        "1. 保留已经确认的议题与结论，不要丢掉已有待办；\n"
-        "2. 把新增信息补充到对应议题，避免重复；\n"
-        "3. 只基于给定内容，不要编造；\n"
-        "4. 数字、日期、专有名词和数量词只能来自转写；不要自行添加"
+        "1. summary 输出更新后的整体摘要，控制在1200字以内；\n"
+        "2. topics 只输出本段新增或需要更新的议题，不要重复未变化的旧议题。"
+        "新增议题用新标题；更新旧议题时必须复用上一版中完全相同的 title，"
+        "未返回的旧议题由系统保留。每项详情不超过150字；\n"
+        "3. todos 只输出本段新增，或任务、责任人、截止时间有变化的待办；"
+        "未变化的旧待办由系统保留；\n"
+        "4. 只基于给定内容，不要编造；数字、日期、专有名词和数量词只能来自转写；"
+        "不要自行添加"
         "“三大/四大/五项”等数量词，列举项与数量词不一致时删除数量词；\n"
         "5. 结合知识库和上下文修正上一版中明显的 ASR 同音/错字；"
         "不能确认的实体、年份和事件细节改为概括或省略；\n"
-        "6. 输出同样的 JSON 结构，并额外给出 corrections 字段："
+        "6. 输出 JSON，包含更新后的 summary、增量 topics、增量 todos，"
+        "并给出 corrections 字段："
         '[{"from":"转写中的错误片段","to":"知识库规范词","confidence":0.9}]；'
         "只列有把握的项，不确定就不要列。\n\n"
-        "摘要控制在1200字以内，议题不超过12项，每项详情不超过150字；"
-        "不要重复输出整段转写。todos只输出新增或更新的待办，旧待办由系统保留。\n\n"
         + priority_prompt
-        + f"上一版纪要：\n{json.dumps(prompt_previous, ensure_ascii=False)}\n\n"
+        + f"上一版纪要（仅供引用，不要原样重复）：\n"
+        f"{json.dumps(prompt_previous, ensure_ascii=False)}\n\n"
         f"新增转写：\n---\n{_format_lines(new_lines)}\n---"
     )
     prompt = prompt_prefix + prompt_body
@@ -256,15 +342,8 @@ async def _rolling_update(
     if not isinstance(parsed, dict) or not isinstance(parsed.get("summary"), str):
         logger.warning("滚动纪要结构无效 meeting=%s，保留上一版", previous.meeting_id)
         return None
-    from ..evidence import preserve_previous_evidence
-
     result = _finalize_minutes(parsed, new_lines, model)
-    tasks = {str(item.get("task") or "") for item in result.get("todos", [])}
-    result["todos"] = list(result.get("todos") or []) + [
-        item for item in prev_payload["todos"]
-        if isinstance(item, dict) and str(item.get("task") or "") not in tasks
-    ]
-    return preserve_previous_evidence(prev_payload, result)
+    return _merge_rolling_delta(prev_payload, result)
 
 
 async def generate_progressive_draft(

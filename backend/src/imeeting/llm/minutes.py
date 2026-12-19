@@ -1,10 +1,13 @@
-"""会议纪要生成：map-reduce 分段摘要。
+"""会议纪要生成：可收缩的 map-reduce 分段摘要。
 
 长会议无法一次性塞进 LLM 上下文，因此：
 1. 按时间窗口切成若干段（map），每段单独摘要；
 2. 把各段摘要合并后再做一次总结（reduce）。
 
-短会议直接走单次调用，省掉不必要的开销。
+模型输出也有上限：一次要求它复述整场会议的详细纪要时，输出会被截断。
+因此 map/reduce 遇到 ``LLMTruncatedError`` 都改为二分输入、保留每段完整
+结果，reduce 的局部结果在本地按原顺序合并。短会议直接走单次调用，被截断
+时同样回退到分段路径，绝不把不完整的模型输出交给调用方。
 """
 
 from __future__ import annotations
@@ -14,13 +17,22 @@ import logging
 import re
 
 from ..settings import get_config
-from .client import LLMClient, LLMError, extract_json
+from .client import LLMClient, LLMError, LLMTruncatedError, extract_json
 from .types import TranscriptLine
 
 logger = logging.getLogger(__name__)
 
 # 单次调用能安全处理的字符数上限（约 4000 token 的中文）
 SINGLE_PASS_LIMIT = 8000
+
+# 一场长会议最终纪要的输出预算。reduce 被截断而分组时，各组按所辖
+# map 摘要的比例分配预算，本地拼接后的总量仍与完整单次 reduce 相近。
+REDUCE_SUMMARY_MAX_CHARS = 1200
+REDUCE_TOPIC_MAX_ITEMS = 14
+REDUCE_TOPIC_DETAIL_MAX_CHARS = 160
+REDUCE_TOPIC_CONCLUSION_MAX_CHARS = 80
+REDUCE_TODO_MAX_ITEMS = 20
+REDUCE_TODO_FIELD_MAX_CHARS = 80
 
 
 #: 这些词开头的片段通常是上一句的延续，而不是新话题
@@ -119,6 +131,230 @@ def _mmss(ms: int) -> str:
     return f"{total // 60:02d}:{total % 60:02d}"
 
 
+async def _summarize_chunk(
+    client: LLMClient,
+    chunk: list[TranscriptLine],
+    *,
+    index: int,
+    total: int,
+    glossary_prompt: str,
+    priority_prompt: str,
+    meeting_id: int | None,
+) -> list[str]:
+    """摘要一个 map 分段；输出被截断时二分转写，结果按时间顺序展开。"""
+    prompt = (
+        f"这是会议的第 {index}/{total} 部分转写内容。"
+        + (f"\n{glossary_prompt}" if glossary_prompt else "")
+        + (f"\n{priority_prompt}" if priority_prompt else "")
+        + "请提炼关键信息，保留议题、结论、待办及其责任人，不要添加原文没有的内容。\n\n"
+        + f"---\n{_format_lines(chunk)}\n---"
+    )
+    try:
+        raw = await client.chat(
+            [{"role": "user", "content": prompt}],
+            temperature=0.2,
+            meeting_id=meeting_id,
+            purpose="minutes_map",
+        )
+        return [raw.strip()]
+    except LLMTruncatedError:
+        if len(chunk) <= 1:
+            logger.warning(
+                "单条转写的分段摘要仍被截断 meeting=%s part=%d chars=%d",
+                meeting_id,
+                index,
+                len(chunk[0].text or ""),
+            )
+            raise
+        midpoint = len(chunk) // 2
+        logger.warning(
+            "分段摘要被截断，继续二分 meeting=%s part=%d lines=%d -> %d + %d",
+            meeting_id,
+            index,
+            len(chunk),
+            midpoint,
+            len(chunk) - midpoint,
+        )
+        left = await _summarize_chunk(
+            client,
+            chunk[:midpoint],
+            index=index,
+            total=total,
+            glossary_prompt=glossary_prompt,
+            priority_prompt=priority_prompt,
+            meeting_id=meeting_id,
+        )
+        right = await _summarize_chunk(
+            client,
+            chunk[midpoint:],
+            index=index,
+            total=total,
+            glossary_prompt=glossary_prompt,
+            priority_prompt=priority_prompt,
+            meeting_id=meeting_id,
+        )
+        return left + right
+
+
+def _scaled_budget(overall: int, minimum: int, count: int, total: int) -> int:
+    """按一份 reduce 分组所覆盖的 map 摘要比例分配输出预算。"""
+    if count >= total:
+        return overall
+    return max(minimum, (overall * count + total - 1) // total)
+
+
+def _reduce_prompt(
+    note: str,
+    priority_prompt: str,
+    merged: str,
+    *,
+    part_count: int,
+    total_parts: int,
+) -> str:
+    summary_limit = _scaled_budget(
+        REDUCE_SUMMARY_MAX_CHARS, 120, part_count, total_parts
+    )
+    topic_limit = _scaled_budget(REDUCE_TOPIC_MAX_ITEMS, 1, part_count, total_parts)
+    todo_limit = _scaled_budget(REDUCE_TODO_MAX_ITEMS, 1, part_count, total_parts)
+    return (
+        note
+        + priority_prompt
+        + f"以下是同一场会议各部分的摘要（本次处理全部 {total_parts} 个分段中的 "
+        f"{part_count} 个），请收拢为结构化纪要。\n"
+        "要求：合并重复议题，保持时间顺序，不要丢失明确待办；只写有依据的内容。\n"
+        f"输出预算必须遵守，给后续合并保留余量：\n"
+        f"- summary 不超过 {summary_limit} 字；\n"
+        f"- topics 最多 {topic_limit} 项；每项 title 不超过 24 字，detail 不超过 "
+        f"{REDUCE_TOPIC_DETAIL_MAX_CHARS} 字，conclusion 不超过 "
+        f"{REDUCE_TOPIC_CONCLUSION_MAX_CHARS} 字；\n"
+        f"- todos 最多 {todo_limit} 项；每项 task、owner、due 均不超过 "
+        f"{REDUCE_TODO_FIELD_MAX_CHARS} 字；\n"
+        "按重要性合并相近议题，不要反复展开同一件事；宁缺毋滥，但不要漏掉明确的待办。\n\n"
+        "输出 JSON，结构如下：\n"
+        '{"summary":"整体摘要","topics":[{"title":"议题","detail":"说明","conclusion":"结论"}],'
+        '"todos":[{"task":"待办","owner":"责任人","due":"截止时间"}]}\n\n'
+        f"各部分摘要：\n---\n{merged}\n---"
+    )
+
+
+async def _reduce_minutes(
+    client: LLMClient,
+    partials: list[str],
+    *,
+    note: str,
+    priority_prompt: str,
+    meeting_id: int | None,
+    total_parts: int | None = None,
+) -> dict:
+    """把 map 摘要收拢为结构化纪要；输出超限时分组 reduce 后本地合并。"""
+    total_parts = total_parts or len(partials)
+    merged = "\n\n".join(partials)
+    try:
+        raw = await client.chat(
+            [{
+                "role": "user",
+                "content": _reduce_prompt(
+                    note,
+                    priority_prompt,
+                    merged,
+                    part_count=len(partials),
+                    total_parts=total_parts,
+                ),
+            }],
+            json_mode=True,
+            meeting_id=meeting_id,
+            purpose="minutes_reduce",
+        )
+    except LLMTruncatedError:
+        if len(partials) == 1:
+            # 这一份 map 摘要本身已经由模型完整输出。再次压缩仍超限时，
+            # 宁可保留完整纯文本摘要，也不丢弃整场会议的纪要。
+            logger.warning(
+                "单个分段摘要仍无法压缩为 JSON，保留完整纯文本 meeting=%s",
+                meeting_id,
+            )
+            return {
+                "summary": partials[0].strip(),
+                "topics": [],
+                "todos": [],
+                "corrections": [],
+            }
+        midpoint = len(partials) // 2
+        logger.warning(
+            "会议纪要 reduce 输出被截断，分组重试 meeting=%s parts=%d -> %d + %d",
+            meeting_id,
+            len(partials),
+            midpoint,
+            len(partials) - midpoint,
+        )
+        left = await _reduce_minutes(
+            client,
+            partials[:midpoint],
+            note=note,
+            priority_prompt=priority_prompt,
+            meeting_id=meeting_id,
+            total_parts=total_parts,
+        )
+        right = await _reduce_minutes(
+            client,
+            partials[midpoint:],
+            note=note,
+            priority_prompt=priority_prompt,
+            meeting_id=meeting_id,
+            total_parts=total_parts,
+        )
+        return _merge_parsed_minutes([left, right])
+
+    parsed = extract_json(raw)
+    if not isinstance(parsed, dict):
+        logger.warning("模型输出无法解析为 JSON，降级为纯文本摘要")
+        return {
+            "summary": raw.strip(),
+            "topics": [],
+            "todos": [],
+            "corrections": [],
+        }
+    return parsed
+
+
+def _merge_parsed_minutes(parts: list[dict]) -> dict:
+    """按原顺序拼接分组 reduce 的结果，只去重完全相同的条目。"""
+    summaries: list[str] = []
+    topics: list[dict] = []
+    todos: list[dict] = []
+    corrections: list = []
+    seen_topics: set[str] = set()
+    seen_todos: set[str] = set()
+    seen_corrections: set[str] = set()
+    for raw in parts:
+        item = _normalize(raw, "")
+        if item["summary"]:
+            summaries.append(item["summary"])
+        for topic in item["topics"]:
+            signature = json.dumps(topic, ensure_ascii=False, sort_keys=True)
+            if signature not in seen_topics:
+                seen_topics.add(signature)
+                topics.append(topic)
+        for todo in item["todos"]:
+            signature = json.dumps(todo, ensure_ascii=False, sort_keys=True)
+            if signature not in seen_todos:
+                seen_todos.add(signature)
+                todos.append(todo)
+        for correction in item.get("corrections") or []:
+            signature = json.dumps(
+                correction, ensure_ascii=False, sort_keys=True, default=str
+            )
+            if signature not in seen_corrections:
+                seen_corrections.add(signature)
+                corrections.append(correction)
+    return {
+        "summary": "\n\n".join(summaries),
+        "topics": topics,
+        "todos": todos,
+        "corrections": corrections,
+    }
+
+
 async def generate_minutes(
     lines: list[TranscriptLine],
     *,
@@ -196,79 +432,63 @@ async def generate_minutes(
     if len(transcript) <= SINGLE_PASS_LIMIT:
         # 短会议：一次搞定
         prompt = draft_note + prompt_template.replace("{transcript}", transcript)
-        raw = await client.chat(
-            [{"role": "user", "content": prompt}],
-            json_mode=True,
-            meeting_id=meeting_id,
-            purpose="minutes_draft" if draft else "minutes",
-        )
-        parsed = extract_json(raw)
-        if parsed is None:
-            logger.warning("模型输出无法解析为 JSON，降级为纯文本摘要")
-            return {
-                "summary": raw.strip(),
-                "topics": [],
-                "todos": [],
-                "raw_markdown": raw.strip(),
-                "model": client.model,
-            }
-        return _finalize_minutes(parsed, lines, client.model)
+        try:
+            raw = await client.chat(
+                [{"role": "user", "content": prompt}],
+                json_mode=True,
+                meeting_id=meeting_id,
+                purpose="minutes_draft" if draft else "minutes",
+            )
+        except LLMTruncatedError:
+            logger.warning(
+                "单次纪要输出被截断，回退到分段摘要 meeting=%s chars=%d",
+                meeting_id,
+                len(transcript),
+            )
+        else:
+            parsed = extract_json(raw)
+            if not isinstance(parsed, dict):
+                logger.warning("模型输出无法解析为 JSON，降级为纯文本摘要")
+                return {
+                    "summary": raw.strip(),
+                    "topics": [],
+                    "todos": [],
+                    "raw_markdown": raw.strip(),
+                    "model": client.model,
+                }
+            return _finalize_minutes(parsed, lines, client.model)
 
     # 长会议：map-reduce
     logger.info("转写内容 %d 字符，超出单次上限，启用分段摘要", len(transcript))
     chunks = _split_by_window(lines, int(get_config("llm.summary_window_minutes") or 10))
     logger.info("切分为 %d 段", len(chunks))
 
-    partials: list[str] = []
+    partial_bodies: list[str] = []
     for i, chunk in enumerate(chunks, 1):
-        chunk_text = _format_lines(chunk)
-        raw = await client.chat(
-            [
-                {
-                    "role": "user",
-                    "content": (
-                        f"这是会议的第 {i}/{len(chunks)} 部分转写内容。"
-                    + (f"\n{glossary_prompt}" if glossary_prompt else "")
-                        + (f"\n{priority_prompt}" if priority_prompt else "")
-                        + "请提炼关键信息，保留议题、结论、待办及其责任人，不要添加原文没有的内容。\n\n"
-                        f"---\n{chunk_text}\n---"
-                    ),
-                }
-            ],
-            temperature=0.2,
-            meeting_id=meeting_id,
-            purpose="minutes_map",
+        partial_bodies.extend(
+            await _summarize_chunk(
+                client,
+                chunk,
+                index=i,
+                total=len(chunks),
+                glossary_prompt=glossary_prompt,
+                priority_prompt=priority_prompt,
+                meeting_id=meeting_id,
+            )
         )
-        partials.append(f"【第 {i} 部分】\n{raw.strip()}")
-
+    partials = [
+        f"【第 {i} 部分】\n{body}"
+        for i, body in enumerate(partial_bodies, 1)
+    ]
     merged = "\n\n".join(partials)
-    final_prompt = (
-        draft_note
-        + priority_prompt
-        + "以下是同一场会议各部分的摘要，请合并为一份完整的会议纪要。\n"
-        "要求：合并重复议题，保持时间顺序，不要丢失任何待办事项。\n\n"
-        "输出 JSON，结构如下：\n"
-        '{"summary":"整体摘要","topics":[{"title":"议题","detail":"说明","conclusion":"结论"}],'
-        '"todos":[{"task":"待办","owner":"责任人","due":"截止时间"}]}\n\n'
-        f"各部分摘要：\n---\n{merged}\n---"
-    )
-
-    raw = await client.chat(
-        [{"role": "user", "content": final_prompt}],
-        json_mode=True,
+    parsed = await _reduce_minutes(
+        client,
+        partials,
+        note=draft_note,
+        priority_prompt=priority_prompt,
         meeting_id=meeting_id,
-        purpose="minutes_reduce",
+        total_parts=len(partials),
     )
-    parsed = extract_json(raw)
-    if parsed is None:
-        return {
-            "summary": raw.strip(),
-            "topics": [],
-            "todos": [],
-            "raw_markdown": merged,
-            "model": client.model,
-        }
-
     result = _finalize_minutes(parsed, lines, client.model)
     result["raw_markdown"] = merged
     return result
