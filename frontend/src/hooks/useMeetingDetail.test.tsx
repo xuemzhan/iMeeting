@@ -262,6 +262,23 @@ describe('useMeetingDetail', () => {
     window.removeEventListener('audio-player-seek', heard)
   })
 
+  it('转写时间戳同时携带录音会话，供长会议定位到正确分段', async () => {
+    const heard = vi.fn()
+    window.addEventListener('audio-player-seek', heard)
+    const { result } = setup()
+    await waitFor(() => expect(result.current.data).toBeDefined())
+
+    act(() => {
+      result.current.handleSeek(4200, 'session-two')
+    })
+
+    expect((heard.mock.calls[0][0] as CustomEvent).detail).toEqual({
+      ms: 4200,
+      sessionId: 'session-two',
+    })
+    window.removeEventListener('audio-player-seek', heard)
+  })
+
   it('URL 带时间戳且有音频时自动跳转一次', async () => {
     mockedMeeting.get.mockResolvedValue(detail({ has_audio: true }))
     const heard = vi.fn()

@@ -267,6 +267,115 @@ class TestAudioPlayback:
         # 不能把服务端路径暴露给前端
         assert "audio_path" not in body
 
+    def test_long_meeting_exposes_each_recording_session(
+        self, client, auth_headers, admin_user, tmp_path
+    ):
+        """刷新/重连产生多段 WAV 时，详情应列出各自的时间轴范围。"""
+        from sqlmodel import Session
+
+        from imeeting.db import engine
+        from imeeting.models import MeetingSession
+
+        mid = _make_meeting(admin_user.id)
+        first = tmp_path / "part-one.wav"
+        second = tmp_path / "part-two.wav"
+        first.write_bytes(b"RIFF-first-audio")
+        second.write_bytes(b"RIFF-second-audio")
+        _set_audio_path(mid, str(second))
+        with Session(engine) as db:
+            db.add(
+                MeetingSession(
+                    meeting_id=mid,
+                    session_id="session-one",
+                    start_offset_ms=0,
+                    duration_ms=900_000,
+                    segment_count=120,
+                    audio_path=str(first),
+                    status="abandoned",
+                )
+            )
+            db.add(
+                MeetingSession(
+                    meeting_id=mid,
+                    session_id="session-two",
+                    start_offset_ms=900_000,
+                    duration_ms=600_000,
+                    segment_count=80,
+                    audio_path=str(second),
+                    status="finished",
+                )
+            )
+            db.commit()
+
+        detail = client.get(
+            f"/api/v1/meetings/{mid}", headers=auth_headers
+        ).json()
+        assert detail["has_audio"] is True
+        assert [
+            (
+                row["session_id"],
+                row["start_ms"],
+                row["duration_ms"],
+                row["segment_count"],
+                row["is_primary"],
+            )
+            for row in detail["audio_tracks"]
+        ] == [
+            ("session-one", 0, 900_000, 120, False),
+            ("session-two", 900_000, 600_000, 80, True),
+        ]
+        assert "audio_path" not in detail
+        assert all("audio_path" not in row for row in detail["audio_tracks"])
+
+        older = client.get(
+            f"/api/v1/meetings/{mid}/audio",
+            params={"session_id": "session-one"},
+            headers=auth_headers,
+        )
+        latest = client.get(
+            f"/api/v1/meetings/{mid}/audio",
+            params={"session_id": "session-two"},
+            headers=auth_headers,
+        )
+        assert older.status_code == 200 and older.content == b"RIFF-first-audio"
+        assert latest.status_code == 200 and latest.content == b"RIFF-second-audio"
+        # 不带参数的旧 URL 保持兼容，仍返回 meeting.audio_path 指向的一段。
+        legacy = client.get(f"/api/v1/meetings/{mid}/audio", headers=auth_headers)
+        assert legacy.status_code == 200 and legacy.content == b"RIFF-second-audio"
+
+    def test_audio_rejects_unknown_or_cross_meeting_session_id(
+        self, client, auth_headers, admin_user, tmp_path
+    ):
+        from sqlmodel import Session
+
+        from imeeting.db import engine
+        from imeeting.models import MeetingSession
+
+        mid = _make_meeting(admin_user.id, "有录音")
+        other = _make_meeting(admin_user.id, "另一场")
+        secret = tmp_path / "secret.wav"
+        secret.write_bytes(b"RIFF-secret")
+        with Session(engine) as db:
+            db.add(
+                MeetingSession(
+                    meeting_id=other,
+                    session_id="other-session",
+                    duration_ms=1000,
+                    audio_path=str(secret),
+                    status="finished",
+                )
+            )
+            db.commit()
+
+        for params in ({"session_id": "not-found"}, {"session_id": "other-session"}):
+            resp = client.get(
+                f"/api/v1/meetings/{mid}/audio",
+                params=params,
+                headers=auth_headers,
+            )
+            assert resp.status_code == 404
+            assert b"secret" not in resp.content
+
     def test_deleting_meeting_removes_audio(
         self, client, auth_headers, admin_user, tmp_path, monkeypatch
     ):

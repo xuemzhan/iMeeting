@@ -128,6 +128,16 @@ export interface MeetingDetail extends Meeting {
   segments: ApiSegment[]
   speakers: MeetingSpeaker[]
   speaker_low_confidence_threshold?: number
+  /** 各段录音的会话与全局时间轴范围；不包含服务端路径。 */
+  audio_tracks?: AudioTrack[]
+}
+
+export interface AudioTrack {
+  session_id: string
+  start_ms: number
+  duration_ms: number
+  segment_count: number
+  is_primary?: boolean
 }
 
 /**
@@ -213,6 +223,8 @@ export interface AdminDashboard {
 export interface ApiSegment {
   id: number
   segment_id: string
+  /** 产生该片段的录音会话；长会议重连后音频会拆成多段。 */
+  session_id?: string | null
   text: string
   original_text?: string
   is_final: boolean

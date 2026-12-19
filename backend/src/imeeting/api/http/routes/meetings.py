@@ -7,6 +7,7 @@ import json
 import logging
 import zipfile
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import Response
@@ -47,6 +48,7 @@ from ....models import (
     utcnow,
 )
 from ....schemas import (
+    AudioTrackOut,
     MeetingBulkDeleteRequest,
     MeetingBulkDeleteResult,
     MeetingBulkExportRequest,
@@ -577,6 +579,42 @@ def get_meeting(
 
     detail = MeetingDetail.model_validate(meeting)
     detail.segments = [SegmentOut.model_validate(s) for s in segments]
+    # 同一场长会议刷新/断线重连后会产生多个会话，每段会话各有一个 WAV。
+    # 只给前端安全的会话元数据，绝不暴露服务端路径；实际按 session_id 取音频。
+    tracks: list[AudioTrackOut] = []
+    session_rows = db.exec(
+        select(MeetingSession)
+        .where(MeetingSession.meeting_id == meeting_id)
+        .order_by(MeetingSession.start_offset_ms, MeetingSession.id)
+    ).all()
+    for session in session_rows:
+        audio_path = session.audio_path
+        if not audio_path or not Path(audio_path).exists():
+            continue
+        tracks.append(
+            AudioTrackOut(
+                session_id=session.session_id,
+                start_ms=int(session.start_offset_ms or 0),
+                duration_ms=int(session.duration_ms or 0),
+                segment_count=int(session.segment_count or 0),
+                is_primary=bool(
+                    meeting.audio_path and audio_path == meeting.audio_path
+                ),
+            )
+        )
+    if not tracks and meeting.audio_path and Path(meeting.audio_path).exists():
+        # 兼容只有 meeting.audio_path、没有会话表记录的历史会议。
+        tracks.append(
+            AudioTrackOut(
+                session_id="",
+                start_ms=0,
+                duration_ms=int(meeting.duration_ms or 0),
+                segment_count=int(meeting.segment_count or 0),
+                is_primary=True,
+            )
+        )
+    detail.audio_tracks = tracks
+    detail.has_audio = bool(tracks)
     # 说话人重要程度随详情一起下发：详情页据此渲染「关键/次要」标签与
     # 参会人面板，避免再发一次请求。
     detail.speakers = [
@@ -656,6 +694,7 @@ def purge_meeting(
 @router.get("/{meeting_id}/audio")
 def get_meeting_audio(
     meeting_id: int,
+    session_id: str | None = Query(default=None, max_length=64),
     user: User = Depends(get_current_user_or_anonymous),
     db: Session = Depends(get_session),
 ):
@@ -663,16 +702,27 @@ def get_meeting_audio(
 
     Starlette 的 FileResponse 会自动处理 HTTP Range，音频播放器因此
     可以拖动进度条；若手工返回整段字节流，浏览器就得下完才能跳转。
+    ``session_id`` 用于长会议：每次重连的录音是独立 WAV，不能只返回最后一次。
     """
-    from pathlib import Path
-
     from fastapi.responses import FileResponse
 
     meeting = _owned(meeting_id, user, db)
-    if not meeting.audio_path:
+    audio_path = meeting.audio_path
+    if session_id is not None:
+        session = db.exec(
+            select(MeetingSession).where(
+                MeetingSession.meeting_id == meeting_id,
+                MeetingSession.session_id == session_id,
+                MeetingSession.audio_path.is_not(None),
+            )
+        ).first()
+        if session is None or not session.audio_path:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="该录音分段不存在")
+        audio_path = session.audio_path
+    if not audio_path:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="该会议没有留存音频")
 
-    path = Path(meeting.audio_path)
+    path = Path(audio_path)
     if not path.exists():
         logger.warning("音频文件已丢失: %s", path)
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="音频文件已不存在")

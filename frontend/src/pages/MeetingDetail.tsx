@@ -165,7 +165,11 @@ export default function MeetingDetail() {
           {/* 音频播放器 */}
           {data.has_audio && (
             <div className="mb-4">
-              <AudioPlayer meetingId={meetingId} />
+              <AudioPlayer
+                meetingId={meetingId}
+                tracks={data.audio_tracks ?? []}
+                durationMs={data.duration_ms}
+              />
             </div>
           )}
 

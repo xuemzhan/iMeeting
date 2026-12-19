@@ -144,8 +144,12 @@ export function useMeetingDetail(
     }
   }
 
-  const handleSeek = (ms: number) => {
-    window.dispatchEvent(new CustomEvent('audio-player-seek', { detail: ms }))
+  const handleSeek = (ms: number, sessionId?: string) => {
+    window.dispatchEvent(
+      new CustomEvent('audio-player-seek', {
+        detail: sessionId === undefined ? ms : { ms, sessionId },
+      }),
+    )
   }
 
   return {
@@ -188,4 +192,3 @@ export function useMeetingDetail(
     onMinutesSaved,
   }
 }
-

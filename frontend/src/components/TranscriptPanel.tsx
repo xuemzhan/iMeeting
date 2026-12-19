@@ -30,7 +30,7 @@ function paragraphImportance(
 interface TranscriptPanelProps {
   segments: ApiSegment[]
   hasAudio: boolean
-  onSeek: (ms: number) => void
+  onSeek: (ms: number, sessionId?: string) => void
   onRenameSpeaker: (fromLabel: string, name: string) => Promise<void>
   onConfirmSpeaker: (segment: ApiSegment) => Promise<void>
   onEditSegment: (segment: ApiSegment) => void
@@ -109,7 +109,11 @@ export function TranscriptPanel({
               {hasAudio ? (
                 <button
                   type="button"
-                  onClick={() => onSeek(paragraph.startMs)}
+                  onClick={() => {
+                    const sessionId = paragraph.items[0]?.session_id
+                    if (sessionId) onSeek(paragraph.startMs, sessionId)
+                    else onSeek(paragraph.startMs)
+                  }}
                   className="w-12 shrink-0 pt-0.5 font-mono text-[11px] tabular-nums text-tertiary transition-colors hover:text-[var(--accent)]"
                   title="跳转到此位置"
                 >
@@ -332,4 +336,3 @@ export function TranscriptPanel({
     </section>
   )
 }
-

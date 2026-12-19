@@ -142,6 +142,8 @@ class SegmentOut(BaseModel):
 
     id: int
     segment_id: str
+    #: 产生该片段的录音会话；长会议重连后会拆成多段独立 WAV。
+    session_id: str | None = None
     text: str
     original_text: str = ""
     is_final: bool
@@ -223,10 +225,21 @@ class SpeakerStateUpdate(BaseModel):
     state: int = Field(ge=1, le=2)
 
 
+class AudioTrackOut(BaseModel):
+    """一段可回放的会议录音及其在会议全局时间轴上的起点。"""
+
+    session_id: str
+    start_ms: int
+    duration_ms: int
+    segment_count: int = 0
+    is_primary: bool = False
+
+
 class MeetingDetail(MeetingOut):
     segments: list[SegmentOut] = []
     speakers: list[MeetingSpeakerOut] = []
     speaker_low_confidence_threshold: float = 0.62
+    audio_tracks: list[AudioTrackOut] = []
 
 
 class MeetingUpdate(BaseModel):

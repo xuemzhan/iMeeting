@@ -383,8 +383,9 @@ export const meetingApi = {
 
   exportUrl: (id: number, format: string) => `/api/v1/meetings/${id}/export?format=${format}`,
 
-  /** 音频回放 URL。需要鉴权，用 fetch + blob 方式加载。 */
-  audioUrl: (id: number) => `/api/v1/meetings/${id}/audio`,
+  /** 音频回放 URL；长会议按 session_id 取点击位置所属的录音分段。 */
+  audioUrl: (id: number, sessionId?: string) =>
+    `/api/v1/meetings/${id}/audio${sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : ''}`,
 
   createExportJob: (id: number, format: string) =>
     request<Job>(`/api/v1/meetings/${id}/export-jobs`, {
